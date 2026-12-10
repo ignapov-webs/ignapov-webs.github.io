@@ -31,6 +31,12 @@
   .btn { border: 1px solid var(--line); background: #fff; color: var(--text); border-radius: 10px; padding: 10px 13px; font-size: 14px; cursor: pointer; }
   .btn:active { transform: scale(.97); }
 
+  /* Selector de año */
+  .selanios { display: flex; gap: 6px; flex-wrap: wrap; }
+  .selanios .ya { border: 1px solid var(--line); background: #fff; color: var(--text); border-radius: 999px; padding: 9px 15px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .selanios .ya.activo { background: var(--header); color: #fff; border-color: var(--header); }
+  .selanios .ya:active { transform: scale(.97); }
+
   .wrap { max-width: 1400px; margin: 12px auto 36px; padding: 0 12px; }
   .estado { padding: 36px 14px; text-align: center; color: var(--muted); font-size: 15px; }
   .estado.error { color: #b91c1c; }
@@ -57,80 +63,158 @@
 <body>
   <header>
     <h1>📅 MamaPlan <span id="hdrAnio"></span>— Cirugía General</h1>
-    <div class="sub">Consulta de solo lectura · se actualiza al recargar</div>
+    <div class="sub">Consulta de solo lectura · elige el año con los botones</div>
   </header>
 
   <div class="toolbar">
+    <span id="selAnios" class="selanios"></span>
     <input id="buscador" type="search" placeholder="🔎 Busca una fecha, código o turno..." oninput="filtrar()">
     <button class="btn" onclick="cargar()">↻ Actualizar</button>
   </div>
 
   <div class="wrap">
-    <div class="estado" id="estado">Cargando el plan…</div>
+    <div class="estado" id="estado">Cargando los planes…</div>
     <div class="tabla-cont" id="cont" style="display:none"></div>
     <div class="actualizado" id="actualizado"></div>
   </div>
 
 <script src="xlsx.full.min.js"></script>
 <script>
-  const ARCHIVOS = ['plan.xlsx', 'plan.xls'];   // acepta cualquiera de los dos (sube el que prefieras)
-  const HOJA = 'General';                        // hoja a mostrar
-  let anioPlan = new Date().getFullYear();       // año del plan (se detecta del propio archivo al cargar)
-  // Personas que ya no están en plantilla (jubilaciones, bajas definitivas): se elimina su columna
-  // entera de la tabla, identificándolas por su letra en la subcabecera (2ª fila). P. ej. Armendáriz.
-  const OCULTAR_PERSONAS = ['A'];                 // A = Armendáriz (jubilado en julio 2026)
+  // ── Multi-año ──────────────────────────────────────────────────────────────
+  // La app busca un archivo por año en la carpeta turnos, con el nombre planAAAA
+  // (p. ej. plan2026.xls, plan2027.xlsx). Cada año que exista aparece como un botón
+  // arriba para cambiar de año y consultar el histórico. También acepta el nombre
+  // antiguo plan.xls / plan.xlsx (se le asigna el año que se deduce de su contenido),
+  // así que no hace falta renombrar nada para que siga funcionando.
+  const HOJA = 'General';          // hoja a mostrar (si no existe, se usa la primera)
+  const OCULTAR_PERSONAS = ['A'];  // A = Armendáriz (jubilado en julio 2026): se oculta su columna
+  const DESDE = 2024;              // primer año que se busca (el histórico empieza aquí)
 
-  // Prueba los nombres candidatos y devuelve la primera respuesta válida
-  function buscarArchivo(i) {
-    if (i >= ARCHIVOS.length) throw new Error('No se encontró el archivo del plan. Sube plan.xlsx o plan.xls a la carpeta turnos.');
-    return fetch(ARCHIVOS[i] + '?t=' + Date.now()).then(r => r.ok ? r : buscarArchivo(i + 1));
+  let anioPlan = new Date().getFullYear(); // año que se está mostrando (lo usan fechas y guardias)
+  let anioSel  = null;                      // año seleccionado en el botón
+  const planes = {};        // año -> { buf, lastModified }  (archivos encontrados)
+  const cacheRender = {};   // año -> { html, refs, hoja, lastModified }  (ya procesados)
+
+  // Pide un archivo; devuelve la respuesta si existe (200) o null si no (404 / error de red).
+  function pedir(nombre) {
+    return fetch(nombre + '?t=' + Date.now()).then(r => r.ok ? r : null).catch(() => null);
   }
 
-  function cargar() {
+  // Busca el archivo planAAAA.xlsx / planAAAA.xls de un año y lo guarda en 'planes'.
+  async function cargarAnio(y) {
+    for (const nombre of ['plan' + y + '.xlsx', 'plan' + y + '.xls']) {
+      const r = await pedir(nombre);
+      if (r) { planes[y] = { buf: await r.arrayBuffer(), lastModified: r.headers.get('last-modified') }; return; }
+    }
+  }
+
+  // Acepta el nombre antiguo plan.xlsx / plan.xls: deduce su año y lo añade si ese año no tiene ya archivo.
+  async function cargarLegado() {
+    let r = await pedir('plan.xlsx'); if (!r) r = await pedir('plan.xls');
+    if (!r) return;
+    const buf = await r.arrayBuffer();
+    const lm = r.headers.get('last-modified');
+    try {
+      const wb = XLSX.read(buf, { type: 'array' });
+      const hoja = wb.Sheets[HOJA] || wb.Sheets[wb.SheetNames[0]];
+      const y = detectarAnio(hoja);
+      if (!planes[y]) planes[y] = { buf, lastModified: lm };
+    } catch (e) { /* ignora un archivo antiguo ilegible */ }
+  }
+
+  // Descubre los archivos disponibles y muestra el año que corresponde.
+  async function cargar() {
     const estado = document.getElementById('estado');
     const cont = document.getElementById('cont');
-    estado.style.display = 'block'; estado.className = 'estado'; estado.textContent = 'Cargando el plan…';
+    estado.style.display = 'block'; estado.className = 'estado'; estado.textContent = 'Cargando los planes…';
     cont.style.display = 'none';
+    for (const k in planes) delete planes[k];
+    for (const k in cacheRender) delete cacheRender[k];
 
-    buscarArchivo(0)
-      .then(r => {
-        const lm = r.headers.get('last-modified');
-        if (lm) {
-          const f = new Date(lm);
-          document.getElementById('actualizado').textContent =
-            'Última actualización: ' + f.toLocaleDateString('es-ES', {day:'2-digit', month:'long', year:'numeric'}) +
-            ', ' + f.toLocaleTimeString('es-ES', {hour:'2-digit', minute:'2-digit'});
-        }
-        return r.arrayBuffer();
-      })
-      .then(buf => {
-        const wb = XLSX.read(buf, { type: 'array', cellStyles: true });
-        const hoja = wb.Sheets[HOJA] || wb.Sheets[wb.SheetNames[0]];
-        if (!hoja) throw new Error('No se encontró la hoja "' + HOJA + '".');
-        reconstruirFechas(hoja);
-        ocultarPersonas(hoja, OCULTAR_PERSONAS);
-        const refsGuardias = añadirGuardiasMama(hoja);
-        const hdr = document.getElementById('hdrAnio');
-        if (hdr) hdr.textContent = anioPlan + ' ';   // año detectado del plan, en la cabecera
-        // Genera tabla HTML respetando celdas combinadas
-        let html = XLSX.utils.sheet_to_html(hoja, { editable: false });
-        cont.innerHTML = html;
-        pintarColores(cont, hoja);
-        refsGuardias.forEach(ref => { const td = document.getElementById('sjs-' + ref); if (td) td.classList.add('g-mama'); });
-        estado.style.display = 'none';
-        cont.style.display = 'block';
-        filtrar();
-        irAlMesActual(cont);
-      })
-      .catch(e => { estado.className = 'estado error'; estado.textContent = '⚠️ ' + e.message; });
+    try {
+      const ahora = new Date().getFullYear();
+      const tareas = [];
+      for (let y = DESDE; y <= ahora + 2; y++) tareas.push(cargarAnio(y));
+      await Promise.all(tareas);
+      await cargarLegado();
+
+      const anios = Object.keys(planes).map(Number).sort((a, b) => a - b);
+      if (!anios.length) throw new Error('No se encontró ningún plan. Sube un archivo plan2026.xls o plan2027.xlsx (o plan.xls) a la carpeta turnos.');
+      construirSelector(anios);
+      const inicial = anios.includes(ahora) ? ahora : anios[anios.length - 1];
+      renderAnio(inicial);
+    } catch (e) {
+      estado.className = 'estado error'; estado.textContent = '⚠️ ' + e.message;
+    }
+  }
+
+  // Dibuja los botones de año.
+  function construirSelector(anios) {
+    const cont = document.getElementById('selAnios');
+    cont.innerHTML = '';
+    anios.forEach(y => {
+      const b = document.createElement('button');
+      b.className = 'ya'; b.textContent = y; b.dataset.anio = y;
+      b.onclick = () => renderAnio(y);
+      cont.appendChild(b);
+    });
+  }
+  function marcarBotones() {
+    document.querySelectorAll('#selAnios .ya').forEach(b => {
+      b.classList.toggle('activo', Number(b.dataset.anio) === anioSel);
+    });
+  }
+
+  // Muestra el plan de un año (lo procesa la primera vez y luego lo cachea).
+  function renderAnio(y) {
+    anioSel = y; anioPlan = y; marcarBotones();
+    const estado = document.getElementById('estado');
+    const cont = document.getElementById('cont');
+    const hdr = document.getElementById('hdrAnio'); if (hdr) hdr.textContent = y + ' ';
+    if (cacheRender[y]) { aplicar(cacheRender[y], cont, estado); return; }
+
+    estado.style.display = 'block'; estado.className = 'estado'; estado.textContent = 'Preparando el plan ' + y + '…';
+    cont.style.display = 'none';
+    try {
+      const p = planes[y];
+      const wb = XLSX.read(p.buf, { type: 'array', cellStyles: true });
+      const hoja = wb.Sheets[HOJA] || wb.Sheets[wb.SheetNames[0]];
+      if (!hoja) throw new Error('El archivo del año ' + y + ' no tiene ninguna hoja.');
+      reconstruirFechas(hoja, y);
+      ocultarPersonas(hoja, OCULTAR_PERSONAS);
+      const refs = añadirGuardiasMama(hoja);
+      const html = XLSX.utils.sheet_to_html(hoja, { editable: false });
+      cacheRender[y] = { html, refs, hoja, lastModified: p.lastModified };
+      aplicar(cacheRender[y], cont, estado);
+    } catch (e) {
+      estado.className = 'estado error'; estado.textContent = '⚠️ ' + e.message;
+    }
+  }
+
+  // Vuelca en pantalla un año ya procesado.
+  function aplicar(obj, cont, estado) {
+    anioPlan = anioSel;
+    cont.innerHTML = obj.html;
+    pintarColores(cont, obj.hoja);
+    obj.refs.forEach(ref => { const td = document.getElementById('sjs-' + ref); if (td) td.classList.add('g-mama'); });
+    const act = document.getElementById('actualizado');
+    if (obj.lastModified) {
+      const f = new Date(obj.lastModified);
+      act.textContent = 'Última actualización del plan ' + anioSel + ': ' +
+        f.toLocaleDateString('es-ES', { day: '2-digit', month: 'long', year: 'numeric' }) +
+        ', ' + f.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    } else { act.textContent = ''; }
+    estado.style.display = 'none';
+    cont.style.display = 'block';
+    filtrar();
+    irAlMesActual(cont);
   }
 
   // Letra de la columna de día -> día de la semana de JS (getUTCDay: Dom=0 … Sáb=6)
   const LETRA_A_DIA = { D: 0, L: 1, M: 2, X: 3, J: 4, V: 5, S: 6 };
 
-  // Deduce el año del plan: la primera letra de día indica en qué día de la
-  // semana cae el 1 de enero, y se busca el año cercano cuyo 1-ene coincide.
-  // Así 2026 (jue), 2027 (vie), etc. se detectan solos sin tocar el código.
+  // Deduce el año de un plan a partir de la primera letra de día (en qué día de la
+  // semana cae su 1 de enero). Solo se usa para el nombre antiguo plan.xls.
   function detectarAnio(hoja) {
     const range = XLSX.utils.decode_range(hoja['!ref']);
     let diaSemana = null;
@@ -141,7 +225,6 @@
     }
     const anioActual = new Date().getFullYear();
     if (diaSemana === null) return anioActual;
-    // prueba el año actual y los más cercanos (prioriza el actual y el futuro)
     for (let off = 0; off <= 3; off++) {
       for (const a of [anioActual + off, anioActual - off]) {
         if (new Date(Date.UTC(a, 0, 1)).getUTCDay() === diaSemana) return a;
@@ -150,11 +233,11 @@
     return anioActual;
   }
 
-  // Reconstruye las fechas reales a partir de la columna de día (consecutiva, empieza el 1-ene del año detectado)
-  function reconstruirFechas(hoja) {
+  // Reconstruye las fechas reales a partir de la columna de día (consecutiva, empieza el 1-ene del año).
+  function reconstruirFechas(hoja, anio) {
     const nom = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb']; // día de semana, por getUTCDay()
     const mes = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
-    anioPlan = detectarAnio(hoja);
+    anioPlan = anio;
     const ancla = Date.UTC(anioPlan, 0, 1); // 1 de enero del año del plan
     let cont = 0;
     const range = XLSX.utils.decode_range(hoja['!ref']);
@@ -217,7 +300,6 @@
     const colG = columnaPorGrupo(hoja, 'Gdia.');
     const colS = columnaPorGrupo(hoja, 'Ste.');
     if (colG < 0 || colS < 0) return refs;
-    // mapa ms(UTC) -> fila, con la misma reconstrucción posicional que usa la tabla
     const mapa = new Map();
     const range = XLSX.utils.decode_range(hoja['!ref']);
     const ancla = Date.UTC(anioPlan, 0, 1);
@@ -235,7 +317,6 @@
         g.l.forEach(x => añadirCodigo(hoja, refG, x));
         refs.push(refG);
       }
-      // saliente = día siguiente, solo si sigue dentro de 2026
       const msSal = ms + 86400000;
       if (new Date(msSal).getUTCFullYear() === 2026) {
         const Rs = mapa.get(msSal);
@@ -250,7 +331,6 @@
   }
 
   // Elimina por completo la columna de cada persona indicada (por su letra en la subcabecera, 2ª fila).
-  // Útil cuando alguien deja la plantilla (p. ej. una jubilación) y su columna ya no debe mostrarse.
   function ocultarPersonas(hoja, letras) {
     if (!letras || !letras.length) return;
     const range = XLSX.utils.decode_range(hoja['!ref']);
@@ -260,14 +340,12 @@
       const v = cell ? String(cell.v).trim() : '';
       if (letras.includes(v)) objetivo.push(C);
     }
-    // borra de derecha a izquierda para no invalidar los índices aún pendientes
     objetivo.sort((a, b) => b - a).forEach(C => eliminarColumna(hoja, C));
   }
 
   // Borra una columna de la hoja, desplazando el resto a la izquierda y ajustando !ref y celdas combinadas.
   function eliminarColumna(hoja, delCol) {
     const range = XLSX.utils.decode_range(hoja['!ref']);
-    // preserva las etiquetas de grupo (p. ej. "Consultas") ancladas en la columna que se borra
     const preservar = [];
     (hoja['!merges'] || []).forEach(m => {
       if (m.s.c === delCol && m.e.c > delCol) {
@@ -289,7 +367,7 @@
       const nuevas = [];
       for (const m of hoja['!merges']) {
         const s = { r: m.s.r, c: m.s.c }, e = { r: m.e.r, c: m.e.c };
-        if (s.c === delCol && e.c === delCol) continue;   // merge de una sola columna: desaparece
+        if (s.c === delCol && e.c === delCol) continue;
         if (s.c > delCol) s.c--;
         if (e.c >= delCol) e.c--;
         if (e.c < s.c) continue;
@@ -300,10 +378,9 @@
     if (hoja['!cols']) hoja['!cols'].splice(delCol, 1);
   }
 
-  // Aplica a cada celda su color real del Excel (avisos). Donde no hay color, pinta rosa los findes.
+  // Aplica a cada celda su color real del Excel. Donde no hay color, pinta rosa los findes.
   function pintarColores(cont, hoja) {
     const range = XLSX.utils.decode_range(hoja['!ref']);
-    // filas de fin de semana según TU columna de día (col B: S = sábado, D = domingo)
     const finde = {};
     for (let R = range.s.r; R <= range.e.r; R++) {
       const cD = hoja[XLSX.utils.encode_cell({ r: R, c: 1 })];
@@ -319,26 +396,23 @@
       if (rgb && rgb.length === 8) rgb = rgb.slice(2);   // ARGB -> RGB
       if (rgb && rgb.toUpperCase() !== 'FFFFFF') {
         td.style.background = '#' + rgb;
-        if (luminancia(rgb) < 140) td.style.color = '#fff';   // texto blanco sobre fondo oscuro
+        if (luminancia(rgb) < 140) td.style.color = '#fff';
       } else if (finde[pos.r]) {
         td.style.background = 'var(--finde)';
       }
     });
   }
 
-  // Desplaza la tabla hasta la primera fila del mes actual (en lugar de quedarse en enero).
-  // Solo se aplica si el plan es del año en curso; para un plan de otro año (p. ej. el 2027
-  // consultado en 2026) se deja al principio, porque "el mes actual" no existe en ese plan.
+  // Desplaza la tabla hasta la primera fila del mes actual. Solo si el año mostrado es el año en curso.
   function irAlMesActual(cont) {
     const hoy = new Date();
-    if (hoy.getFullYear() !== anioPlan) return;
+    if (hoy.getFullYear() !== anioPlan) { cont.scrollTop = 0; return; }
     const mes = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
-    const token = ' ' + mes[hoy.getMonth()] + ' ';   // p. ej. " jun "
+    const token = ' ' + mes[hoy.getMonth()] + ' ';
     const filas = cont.querySelectorAll('table tr');
     for (const tr of filas) {
       const celda = tr.cells && tr.cells[0];
       if (celda && (' ' + celda.textContent + ' ').toLowerCase().includes(token)) {
-        // resta el alto de las cabeceras pegadas (~56px) para que la fila quede visible
         const offset = tr.getBoundingClientRect().top - cont.getBoundingClientRect().top + cont.scrollTop - 56;
         cont.scrollTop = Math.max(0, offset);
         return;
